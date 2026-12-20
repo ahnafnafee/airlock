@@ -47,10 +47,57 @@ function stubDocument() {
 stubDocument();
 const {
   bitsSet, cleanLocalTransfer, elsewhereText, handedOver, nextSaveName, preferShare,
-  progressBitmap, readRow,
+  progressBitmap, readRow, runBatch,
   reconcileLocalTransfers, rowActions, settleAfterSave, terminateTransfer,
 } = await import('./views/inbox.js');
 const { RUNG } = await import('./export.js');
+
+test('Save all picks once, continues past errors and clears only confirmed writes', async () => {
+  const folder = {};
+  const saved = [], cleared = [];
+  let picks = 0;
+  const items = ['a', 'b', 'c'].map((id) => ({ id }));
+  const result = await runBatch(items, 'save', () => {}, {
+    win: { showDirectoryPicker: async () => { picks++; return folder; } },
+    save: async (id, meta, progress, destination) => {
+      saved.push([id, destination.folder]);
+      if (id === 'a') throw new Error('write failed');
+      return id === 'b' ? RUNG.DOWNLOAD : RUNG.SAVE_PICKER;
+    },
+    settle: async ({ id }) => { cleared.push(id); return true; },
+  });
+  assert.equal(picks, 1);
+  assert.deepEqual(saved, items.map(({ id }) => [id, folder]));
+  assert.deepEqual(cleared, ['c']);
+  assert.match(result, /Saved 1.*Requested 1.*1 could not be confirmed/);
+});
+
+test('cancelling the folder picker leaves every transfer untouched', async () => {
+  let started = false;
+  await assert.rejects(runBatch([{ id: 'a' }, { id: 'b' }], 'save', () => {}, {
+    win: { showDirectoryPicker: async () => { throw new DOMException('', 'AbortError'); } },
+    save: async () => { started = true; },
+  }), { name: 'AbortError' });
+  assert.equal(started, false);
+});
+
+test('Remove all confirms the count and declines only the selected transfers', async () => {
+  const items = [{ id: 'a' }, { id: 'b' }];
+  const declined = [];
+  const deps = {
+    win: { confirm: () => false },
+    decline: async (id) => declined.push(id),
+    terminate: async (t, meta, outbound, mutate) => {
+      await mutate();
+      return { terminal: true };
+    },
+  };
+  await runBatch(items, 'remove', () => {}, deps);
+  assert.deepEqual(declined, []);
+  deps.win.confirm = (message) => message.includes('2 incoming files');
+  assert.equal(await runBatch(items, 'remove', () => {}, deps), 'Removed 2.');
+  assert.deepEqual(declined, ['a', 'b']);
+});
 
 const SALT = b64encode(new Uint8Array(16).fill(3));
 const mk = await deriveMaster('correct horse battery staple', SALT);

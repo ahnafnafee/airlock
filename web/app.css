@@ -562,6 +562,8 @@ select:hover { border-color: var(--accent); }
 
 /* ---- rows and cards ----------------------------------------------------- */
 
+.inbox-actions { margin-bottom: 12px; }
+
 .rows {
   display: flex;
   flex-direction: column;

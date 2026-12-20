@@ -4,7 +4,7 @@ import {
 } from '../app.js';
 import { api } from '../api.js';
 import { renderStrip } from '../strip.js';
-import { RUNG, exportFile } from '../export.js';
+import { RUNG, exportFile, saveInFolder } from '../export.js';
 import { DOMAIN, MODE_SEALED, openRecord, modeOf, b64decode, kvGet, kvPut } from '../crypto.js';
 import { numberedName } from '../naming.js';
 import { isIOS, isStandalone } from '../ios.js';
@@ -283,7 +283,7 @@ export async function nextSaveName(name, deps = {}) {
   };
 }
 
-async function saveTransfer(transferId, meta = null, onPercent = null) {
+async function saveTransfer(transferId, meta = null, onPercent = null, batch = null) {
   const { assembleTransfer } = await import('../receive.js');
   const { transfersActive } = await import('../wake.js');
   const publish = progressPublisher(transferId);
@@ -292,7 +292,7 @@ async function saveTransfer(transferId, meta = null, onPercent = null) {
   // download stalls at a fraction of what the link can carry.
   await transfersActive(1);
   try {
-    return await runSave(transferId, meta, onPercent, assembleTransfer, publish);
+    return await runSave(transferId, meta, onPercent, assembleTransfer, publish, batch);
   } catch (err) {
     // Ended without finishing, so whatever figure the other devices are showing
     // is now a claim about a file that is not arriving.
@@ -303,7 +303,7 @@ async function saveTransfer(transferId, meta = null, onPercent = null) {
   }
 }
 
-async function runSave(transferId, meta, onPercent, assembleTransfer, publish) {
+async function runSave(transferId, meta, onPercent, assembleTransfer, publish, batch) {
   // The row already decrypted this transfer's metadata to draw its name, and
   // handing it over is what lets an already-assembled file reach the export
   // with no network in between. A save picker and a share sheet both spend the
@@ -315,6 +315,7 @@ async function runSave(transferId, meta, onPercent, assembleTransfer, publish) {
       publish.report(done, total);
     },
   });
+  if (batch?.folder) return saveInFolder(file, batch.folder);
   // Numbered before it is offered, so the platform is never the one deciding
   // where a copy number goes. Re-wrapping costs no memory: a File built from a
   // File references the same bytes on disk rather than reading them in.
@@ -323,7 +324,8 @@ async function runSave(transferId, meta, onPercent, assembleTransfer, publish) {
     ? file
     : new File([file], plan.name, { type: file.type });
 
-  const rung = await exportFile(offered, { preferShare: preferShare(offered) });
+  // A second picker or share sheet would need another user gesture.
+  const rung = await exportFile(offered, batch ? { downloadOnly: true } : { preferShare: preferShare(offered) });
   if (handedOver(rung)) await plan.commit();
   // Only where the file actually reached somewhere, which is the same evidence
   // settleAfterSave clears the row on. A cancelled export and a hand-off with
@@ -613,13 +615,106 @@ function renderPushOffer(host) {
     : 'Get told when a file arrives while Airlock is open. ', go);
 }
 
+export async function runBatch(items, action, progress, deps = {}) {
+  const save = deps.save || saveTransfer;
+  const settle = deps.settle || settleAfterSave;
+  const decline = deps.decline || api.decline;
+  const terminate = deps.terminate || terminateTransfer;
+  const win = deps.win || window;
+  const saving = action === 'save';
+  if (!saving) {
+    if (action !== 'remove') throw new Error('Unknown inbox action');
+    if (!win.confirm(`Remove all ${items.length} incoming files from your inbox? `
+      + "You won't be able to save them here again. Other recipients keep their copies.")) return;
+  }
+  const folder = saving && typeof win.showDirectoryPicker === 'function'
+    ? await win.showDirectoryPicker({ mode: 'readwrite' }) : null;
+  let completed = 0;
+  let downloads = 0;
+  let failed = 0;
+  for (const [index, { id, meta }] of items.entries()) {
+    const label = `${saving ? 'Saving' : 'Removing'} ${index + 1} of ${items.length}`;
+    progress(label);
+    try {
+      if (saving) {
+        const rung = await save(id, meta, (percent) => progress(`${label} · ${percent}%`), { folder });
+        if (rung === RUNG.DOWNLOAD) downloads++;
+        else if (await settle({ id }, meta, rung)) completed++;
+        else failed++;
+      } else {
+        const result = await terminate({ id }, meta, false, () => decline(id));
+        if (result.terminal) completed++;
+        else failed++;
+      }
+    } catch {
+      failed++;
+    }
+  }
+  return [
+    completed && `${saving ? 'Saved' : 'Removed'} ${completed}.`,
+    downloads && `Requested ${downloads} download${downloads === 1 ? '' : 's'}. Check your downloads before removing files.`,
+    failed && `${failed} could not be confirmed. Check your inbox.`,
+  ].filter(Boolean).join(' ');
+}
+
 registerView('inbox', 'Inbox', (panel) => {
   const list = el('ul', { class: 'rows' });
   const ask = el('p', { class: 'muted notice', hidden: true });
+  const saveAll = el('button', { class: 'ghost', type: 'button' }, 'Save all');
+  const removeAll = el('button', { class: 'ghost', type: 'button' }, 'Remove all');
+  const controls = el('div', { class: 'actions inbox-actions', hidden: true }, saveAll, removeAll);
+  const status = el('p', { class: 'muted', role: 'status', hidden: true });
+  let incoming = [];
+  let deferRefresh = false;
+  let individual = 0;
+  function updateControls() {
+    saveAll.hidden = incoming.filter((item) => item.saveable).length < 2;
+    controls.hidden = incoming.length < 2;
+    saveAll.disabled = removeAll.disabled = list.inert || individual > 0;
+  }
+  async function individualAction(run) {
+    if (list.inert) return;
+    individual++;
+    updateControls();
+    try {
+      await run();
+    } finally {
+      individual--;
+      updateControls();
+    }
+  }
+  async function batch(action) {
+    if (list.inert || individual) return;
+    const items = incoming.filter((item) => action === 'remove' || item.saveable);
+    deferRefresh = true;
+    list.inert = true;
+    updateControls();
+    const report = (text) => {
+      status.hidden = !text;
+      status.textContent = text || '';
+    };
+    try {
+      report(await runBatch(items, action, report));
+    } catch (err) {
+      report(err.name === 'AbortError' ? '' : `Could not save files. ${err.message}`);
+    } finally {
+      deferRefresh = false;
+      try {
+        await refresh();
+      } finally {
+        list.inert = false;
+        updateControls();
+      }
+    }
+  }
+  saveAll.addEventListener('click', () => batch('save'));
+  removeAll.addEventListener('click', () => batch('remove'));
   panel.append(
     el('h2', {}, 'Inbox'),
     el('p', { class: 'muted' }, 'Waiting on your server. Saving a file clears it.'),
     ask,
+    controls,
+    status,
     list);
   renderPushOffer(ask);
   onPushStatus(() => renderPushOffer(ask));
@@ -646,7 +741,7 @@ registerView('inbox', 'Inbox', (panel) => {
   refresh();
   // The nudge says only that something changed, so the list is re-read rather
   // than patched from the event.
-  onInbox(() => refresh());
+  onInbox(() => { if (!deferRefresh) refresh(); });
   // Deliberately not a refresh. Another device ticking along with a save changes
   // one line on one row, and rebuilding the list would re-decrypt every name and
   // remint every thumbnail several times a second for the duration of somebody
@@ -665,6 +760,8 @@ registerView('inbox', 'Inbox', (panel) => {
     } catch (err) {
       if (mine !== generation) return;
       // An empty list would read as an empty inbox, which is a different fact.
+      incoming = [];
+      updateControls();
       list.replaceChildren(el('li', { class: 'bad' }, `The inbox did not load. ${err.message}`));
       return;
     }
@@ -680,6 +777,8 @@ registerView('inbox', 'Inbox', (panel) => {
 
     if (transfers.length === 0) {
       if (mine !== generation) return;
+      incoming = [];
+      updateControls();
       list.replaceChildren(el('li', { class: 'muted' },
         'Nothing waiting. Anything sent from another device lands here.'));
       return;
@@ -690,7 +789,7 @@ registerView('inbox', 'Inbox', (panel) => {
     // for the life of the page, once per repaint per row.
     const minted = [];
     const rows = [];
-    const ready = [];
+    const candidates = [];
     // The elements are about to be replaced, and a figure kept for a transfer
     // that has left the list would otherwise be held for the life of the page.
     elsewhereShown.clear();
@@ -702,8 +801,9 @@ registerView('inbox', 'Inbox', (panel) => {
       if (!listed.has(id)) elsewhereChunks.delete(id);
     }
     for (const t of transfers) {
-      rows.push(await row(t, minted, ready));
+      rows.push(await row(t, minted, candidates));
     }
+    const ready = candidates.filter((item) => item.saveable);
     // Only what became ready while this view was watching. The first refresh
     // seeds the set instead of announcing it, because everything already in the
     // inbox at boot arrived before anyone was here to be told, and a stack of
@@ -718,9 +818,10 @@ registerView('inbox', 'Inbox', (panel) => {
           // The notice hands over its own button so a save started from here
           // reports into the thing that was pressed, rather than going quiet
           // for as long as the file is large.
-          run: (go) => saveTransfer(id, meta, (percent) => { go.textContent = `Saving ${percent}%`; })
-            .then((rung) => settleAfterSave({ id }, meta, rung).then(() => refresh()))
-            .catch((err) => toast(`Could not save. ${err.message}`, { from: name })),
+          run: (go) => individualAction(() =>
+            saveTransfer(id, meta, (percent) => { go.textContent = `Saving ${percent}%`; })
+              .then((rung) => settleAfterSave({ id }, meta, rung).then(() => refresh()))
+              .catch((err) => toast(`Could not save. ${err.message}`, { from: name }))),
         },
       });
     }
@@ -731,6 +832,8 @@ registerView('inbox', 'Inbox', (panel) => {
       return;
     }
     const outgoing = showing;
+    incoming = candidates;
+    updateControls();
     showing = minted;
     list.replaceChildren(...rows);
     // After the swap: revoking a URL still attached to an <img> in the document
@@ -738,13 +841,15 @@ registerView('inbox', 'Inbox', (panel) => {
     release(outgoing);
   }
 
-  async function row(t, minted = [], ready = []) {
+  async function row(t, minted, candidates) {
     const presentation = await readRow(t, state.mk, state.me?.node);
     const { name, detail, meta, saveable, note, reach, total, heldAt } = presentation;
     const allowedActions = new Set(rowActions(presentation));
     // Recorded where the decision is already made, so the arrival notice and the
     // row's own Save button can never disagree about whether a file is ready.
-    if (allowedActions.has('save')) ready.push({ id: t.id, name, meta });
+    if (allowedActions.has('decline')) {
+      candidates.push({ id: t.id, name, meta, saveable: allowedActions.has('save') });
+    }
 
     // Carried by the same record as the name, so it appears with the name rather
     // than waiting on the bytes.
@@ -826,7 +931,7 @@ registerView('inbox', 'Inbox', (panel) => {
       let exported = false;
       const save = el('button', {
         class: 'ghost', type: 'button', 'aria-label': about('Save'),
-        onclick: async () => {
+        onclick: () => individualAction(async () => {
           // A save runs for as long as the file is large, and a second one
           // started underneath it would decrypt the same chunks twice.
           save.disabled = true;
@@ -856,7 +961,7 @@ registerView('inbox', 'Inbox', (panel) => {
             save.disabled = false;
             save.textContent = exported ? 'Save again' : 'Save';
           }
-        },
+        }),
       }, 'Save');
       actions.append(save);
     }
@@ -867,12 +972,12 @@ registerView('inbox', 'Inbox', (panel) => {
     if (allowedActions.has('decline')) {
       actions.append(el('button', {
         class: 'ghost', type: 'button', 'aria-label': about('Decline'),
-        onclick: () => terminalAction('decline', () => api.decline(t.id)),
+        onclick: () => individualAction(() => terminalAction('decline', () => api.decline(t.id))),
       }, 'Decline'));
     }
     actions.append(el('button', {
       class: 'ghost', type: 'button', 'aria-label': about('Delete'),
-      onclick: () => terminalAction('delete', () => api.deleteTransfer(t.id)),
+      onclick: () => individualAction(() => terminalAction('delete', () => api.deleteTransfer(t.id))),
     }, 'Delete'));
 
     // The row's divider is the transfer's own composition. Green is what this

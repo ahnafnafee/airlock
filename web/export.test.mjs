@@ -1,10 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RUNG, exportFile, exportRungs } from './export.js';
+import { RUNG, exportFile, exportRungs, saveInFolder } from './export.js';
 import {
   READAHEAD, assemble, assembledFile, chunkSource, reconcileAssembled, removeAssembled,
 } from './assemble.js';
 import { MODE_SEALED, chunkIdentity, sealChunk } from './crypto.js';
+
+test('folder saves preserve existing files and number copies before the extension', async () => {
+  const files = new Map([['app.apk', 'existing']]);
+  const folder = {
+    async getFileHandle(name, options) {
+      if (!files.has(name) && !options?.create) throw new DOMException('', 'NotFoundError');
+      return {
+        createWritable: () => new WritableStream({
+          write(bytes) { files.set(name, new TextDecoder().decode(bytes)); },
+        }),
+      };
+    },
+  };
+  for (const value of ['first', 'second']) {
+    assert.equal(await saveInFolder(new File([value], 'app.apk'), folder), RUNG.SAVE_PICKER);
+  }
+  assert.deepEqual([...files], [['app.apk', 'existing'], ['app (2).apk', 'first'], ['app (3).apk', 'second']]);
+});
 
 // A stand-in for the origin private file system. Only the four calls assembly
 // makes are implemented, and the sync access handle keeps its bytes in an array
@@ -407,6 +425,18 @@ test('a share that fails for any other reason falls through to the download', as
   assert.equal(rung, RUNG.DOWNLOAD);
   assert.equal(dom.log.filter((e) => e.at === 'click').length, 1);
   assert.equal(dom.log.find((e) => e.at === 'click').download, 'holiday.mp4');
+});
+
+test('batch downloads skip per-file pickers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const dom = fakeDom();
+  let picked = false;
+  const rung = await exportFile(FILE, {
+    downloadOnly: true, nav: {}, doc: dom.doc, urls: dom.urls,
+    win: { showSaveFilePicker: () => { picked = true; } },
+  });
+  assert.equal(picked, false);
+  assert.equal(rung, RUNG.DOWNLOAD);
 });
 
 test('preferShare false never asks about sharing', async (t) => {

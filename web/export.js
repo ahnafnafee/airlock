@@ -11,6 +11,25 @@
 // a separate, retryable action, and the file waits in the app until one of the
 // rungs works.
 
+import { numberedName } from './naming.js';
+
+// A batch gets one folder choice. Check the destination itself for conflicts,
+// including files that were saved outside Airlock.
+export async function saveInFolder(file, folder) {
+  for (let copy = 1; ; copy++) {
+    const name = numberedName(file.name, copy);
+    try {
+      await folder.getFileHandle(name);
+    } catch (err) {
+      if (err.name === 'TypeMismatchError') continue; // A directory owns the name.
+      if (err.name !== 'NotFoundError') throw err;
+      const handle = await folder.getFileHandle(name, { create: true });
+      await file.stream().pipeTo(await handle.createWritable());
+      return RUNG.SAVE_PICKER;
+    }
+  }
+}
+
 export const RUNG = {
   // Chromium desktop only, and the best rung where it exists: the browser writes
   // straight to a location the person chose, streaming, with no object URL and
@@ -42,6 +61,7 @@ export function exportRungs(nav = navigator, win = globalThis) {
 
 export async function exportFile(file, {
   preferShare = false,
+  downloadOnly = false,
   nav = navigator,
   doc = document,
   win = globalThis,
@@ -50,7 +70,7 @@ export async function exportFile(file, {
   // On iOS the share sheet is the rung most likely to reach the Files app, and
   // it needs a user gesture, so the caller passes preferShare from a click
   // handler rather than this module guessing.
-  if (preferShare && nav.canShare?.({ files: [file] })) {
+  if (!downloadOnly && preferShare && nav.canShare?.({ files: [file] })) {
     try {
       await nav.share({ files: [file] });
       return RUNG.SHARE;
@@ -65,7 +85,7 @@ export async function exportFile(file, {
     }
   }
 
-  if (typeof win.showSaveFilePicker === 'function') {
+  if (!downloadOnly && typeof win.showSaveFilePicker === 'function') {
     let writable = null;
     try {
       const handle = await win.showSaveFilePicker({ suggestedName: file.name });
